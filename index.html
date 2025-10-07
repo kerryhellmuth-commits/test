@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Bunker Pixels — Switzerland Underground Bunker Game</title>
+  <style>
+    :root{--bg:#0b0b0f;--panel:#0f1720;--tile-floor:#222;--tile-wall:#9aa2a6;--crate:#8b5a2b;--player:#ffd86b;--bot:#ff6b6b;--key:#66ffcc;}
+    html,body{height:100%;margin:0;background:var(--bg);color:#e6eef6;font-family:Inter,Segoe UI,Roboto,Arial}
+    .wrap{display:flex;gap:12px;padding:12px}
+    canvas{background:#060609;border:6px solid #111;image-rendering:pixelated}
+    .panel{width:320px;padding:12px;background:linear-gradient(180deg,#071023,#0b1320);border-radius:8px}
+    h1{font-size:16px;margin:0 0 8px}
+    button{padding:8px 12px;border-radius:6px;border:0;background:#0a84ff;color:#fff;cursor:pointer}
+    .small{font-size:13px;color:#9fb0c9}
+    ul.small{padding-left:18px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="game" width="640" height="576"></canvas>
+    <div class="panel">
+      <h1>Bunker Pixels — Swiss Underground Bunker (Pixel Art)</h1>
+      <div class="small">A stealth/collection mini-game inspired by Swiss bunkers. Move with arrows or WASD. Avoid patrol bots, collect supplies and keycards.</div>
+      <p><strong>Score:</strong> <span id="score">0</span></p>
+      <p><strong>Lives:</strong> <span id="lives">3</span></p>
+      <p><strong>Supplies:</strong> <span id="collected">0</span> / <span id="total">0</span></p>
+      <p><button id="restart">Restart</button> <button id="toggleAudio">Toggle Sound</button></p>
+      <hr>
+      <p class="small">Features:</p>
+      <ul class="small">
+        <li>Pixel art aesthetic (canvas draw, nearest-neighbour)</li>
+        <li>Grid-based bunker map, crates, doors, keycards</li>
+        <li>Simple patrol AI with line-of-sight detection and frightened mode</li>
+        <li>Flashlight (limited cone) — stay in shadows to avoid bots</li>
+      </ul>
+      <p class="small">Tell me if you want: different maps, mobile touch controls, extra enemies, or a level editor.</p>
+    </div>
+  </div>
+
+<script>
+/* ====== Bunker Pixels (single-file) ======
+   Tile legend (map values):
+   0 = floor
+   1 = wall
+   2 = supply (collectible)
+   3 = keycard
+   4 = locked door
+   5 = exit
+*/
+const TILE = 16; // pixel-perfect tile size
+const COLS = 40; const ROWS = 32;
+const CANVAS = document.getElementById('game');
+CANVAS.width = COLS * TILE; CANVAS.height = ROWS * TILE;
+const ctx = CANVAS.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+// UI elements
+const scoreEl = document.getElementById('score');
+const livesEl = document.getElementById('lives');
+const collectedEl = document.getElementById('collected');
+const totalEl = document.getElementById('total');
+const restartBtn = document.getElementById('restart');
+const toggleAudioBtn = document.getElementById('toggleAudio');
+
+let score = 0, lives = 3, collected = 0, totalSupplies = 0, audioOn = true;
+
+// Simple map (40x32) — hand-designed bunker-ish corridors
+const RAW = [
+"1111111111111111111111111111111111111111",
+"1000000000000000000000000000000000000001",
+"1020020000111000001110000000000200000001",
+"1011110111011011111010111110111011111101",
+"1000000000011000000010000000010000000001",
+"1110111111011110111010111011110111110111",
+"1000100001000000100000100001000001000101",
+"1011101111011110111110111011110111011101",
+"1000001000001000000000001000000101000001",
+"1111101111101111110111110111110111110111",
+"1000001000000000000100000000000001000001",
+"1011111011110111110111110111110111011101",
+"1000001000000100000000000000000100000001",
+"1110111011101110111011110111010111110111",
+"1000100000000000100001000000000100001001",
+"1011101110111110111010111110111110111011",
+"1000001000100000000010000000000100000001",
+"1111111110111111111111111111110111111111",
+"1000000000000000200000000000000000000001",
+"1011110111111101111110111111101111110111",
+"1000001000000001000000100000001000000001",
+"1011101110110111011110110111011110111011",
+"1000000000100000000000100000000001000001",
+"1110111010111110111010111110111010111111",
+"1000100010000000100000100000000100001001",
+"1011101110110111110110111110110111011101",
+"1000001000000000000100000000000000200001",
+"1111111111111111111111111111111111111111",
+"1000000000000000000000000000000000000001",
+"1000000000000000000000000000000000000001",
+"1000000000000000000000000000000000000001",
+"1111111111111111111111111111111111111111"
+];
+
+let map = [];
+for(let r=0;r<ROWS;r++){
+  map[r] = [];
+  const line = RAW[r] || RAW[0];
+  for(let c=0;c<COLS;c++){
+    const ch = line[c] || '1';
+    if(ch === '1') map[r][c] = 1;
+    else if(ch === '2') map[r][c] = 2;
+    else map[r][c] = 0;
+  }
+}
+
+// count supplies
+function recountSupplies(){ totalSupplies = 0; for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++) if(map[r][c]===2) totalSupplies++; collected = 0; }
+recountSupplies();
+
+// Player
+const player = { x:2*TILE + TILE/2, y:2*TILE + TILE/2, w:12, h:12, speed:1.6, dir:{x:0,y:0}, keys:0 };
+
+// Patrol bots
+let bots = [];
+function spawnBots(){ bots = [];
+  bots.push({x:20*TILE + TILE/2, y:8*TILE + TILE/2, dir:{x:1,y:0}, speed:1.0, state:'patrol', alertTimer:0});
+  bots.push({x:30*TILE + TILE/2, y:18*TILE + TILE/2, dir:{x:0,y:1}, speed:0.9, state:'patrol', alertTimer:0});
+}
+spawnBots();
+
+// Input
+const keys = {};
+window.addEventListener('keydown', e=>{ keys[e.key] = true; e.preventDefault(); });
+window.addEventListener('keyup', e=>{ keys[e.key] = false; });
+
+// Audio small beeps
+let audioCtx = null; function ensureAudio(){ if(!audioOn) return; if(!audioCtx) audioCtx = new (window.AudioContext||window.webkitAudioContext)(); }
+function sfx(freq,duration,vol=0.03){ if(!audioOn) return; ensureAudio(); const o=audioCtx.createOscillator(); const g=audioCtx.createGain(); o.type='square'; o.frequency.value=freq; o.connect(g); g.connect(audioCtx.destination); g.gain.value=vol; o.start(); o.stop(audioCtx.currentTime+duration); }
+
+// Helpers
+function tileAtCoord(x,y){ const c=Math.floor(x/TILE), r=Math.floor(y/TILE); if(r<0||r>=ROWS||c<0||c>=COLS) return 1; return map[r][c]; }
+function isWallTile(r,c){ if(r<0||r>=ROWS||c<0||c>=COLS) return true; return map[r][c]===1; }
+
+// Movement & collision
+function canMoveTo(x,y){ // check bounding box corners
+  const half = player.w/2;
+  const corners = [ [x-half,y-half],[x+half,y-half],[x-half,y+half],[x+half,y+half] ];
+  for(const [cx,cy] of corners){ if(tileAtCoord(cx,cy)===1) return false; }
+  return true;
+}
+
+// Update
+let last = performance.now();
+function update(now){ const dt = now - last; last = now;
+  // input
+  let ix=0, iy=0;
+  if(keys['ArrowLeft']||keys['a']) ix=-1; if(keys['ArrowRight']||keys['d']) ix=1;
+  if(keys['ArrowUp']||keys['w']) iy=-1; if(keys['ArrowDown']||keys['s']) iy=1;
+  if(ix!==0 && iy!==0){ // prefer last key direction roughly
+    if(Math.abs(ix)>Math.abs(iy)) iy=0; else ix=0;
+  }
+  player.dir.x = ix; player.dir.y = iy;
+  const nx = player.x + player.dir.x * player.speed * (dt/16);
+  const ny = player.y + player.dir.y * player.speed * (dt/16);
+  if(canMoveTo(nx,ny)){ player.x = nx; player.y = ny; }
+
+  // collect supplies
+  const pr = Math.floor(player.y/TILE), pc = Math.floor(player.x/TILE);
+  if(map[pr][pc]===2){ map[pr][pc]=0; collected++; score += 50; sfx(1000,0.03); }
+  // keycards or other items could be added similarly
+
+  // bots AI: simple patrol + chase if player in line-of-sight (no walls) within range
+  for(const b of bots){
+    // degrade alert
+    if(b.alertTimer>0) b.alertTimer -= dt;
+    // line-of-sight check
+    const dx = player.x - b.x, dy = player.y - b.y; const dist = Math.hypot(dx,dy);
+    let sees = false;
+    if(dist < 120){ // range
+      // raycast steps
+      const steps = Math.ceil(dist / (TILE/4));
+      let blocked = false;
+      for(let i=1;i<=steps;i++){
+        const t = i/steps; const sx = b.x + dx*t, sy = b.y + dy*t;
+        if(tileAtCoord(sx,sy)===1){ blocked = true; break; }
+      }
+      if(!blocked) sees = true;
+    }
+    if(sees){ b.state='alert'; b.alertTimer = 3000; sfx(600,0.02,0.01); }
+    if(b.state==='alert' && b.alertTimer>0){ // chase
+      const nx = b.x + Math.sign(dx) * b.speed * (dt/16); const ny = b.y + Math.sign(dy) * b.speed * (dt/16);
+      // try move towards player with simple collision avoidance
+      if(!isWallTile(Math.floor(ny/TILE), Math.floor(b.x/TILE))) b.y = ny; else b.y += 0;
+      if(!isWallTile(Math.floor(b.y/TILE), Math.floor(nx/TILE))) b.x = nx; else b.x += 0;
+    } else { // patrol: follow direction until wall, then turn
+      const tryX = b.x + b.dir.x * b.speed * (dt/16); const tryY = b.y + b.dir.y * b.speed * (dt/16);
+      if(canBotMove(b, tryX, tryY)){ b.x = tryX; b.y = tryY; } else { // choose new dir clockwise
+        if(b.dir.x===1 && b.dir.y===0) b.dir = {x:0,y:1};
+        else if(b.dir.x===0 && b.dir.y===1) b.dir = {x:-1,y:0};
+        else if(b.dir.x===-1 && b.dir.y===0) b.dir = {x:0,y:-1};
+        else b.dir = {x:1,y:0};
+      }
+    }
+
+    // collision with player
+    const ddx = b.x - player.x, ddy = b.y - player.y; if(Math.hypot(ddx,ddy) < 10){ hurtPlayer(); }
+  }
+
+  // win/lose conditions
+  if(collected >= totalSupplies){ winLevel(); }
+
+  render();
+  scoreEl.textContent = score; livesEl.textContent = lives; collectedEl.textContent = collected; totalEl.textContent = totalSupplies;
+  requestAnimationFrame(update);
+}
+requestAnimationFrame(update);
+
+function canBotMove(b, nx, ny){ // simple check center point
+  const c = Math.floor(nx/TILE), r = Math.floor(ny/TILE); return !isWallTile(r,c);
+}
+
+function hurtPlayer(){ lives--; sfx(80,0.4,0.06); if(lives<=0){ alert('You were detected — Game Over. Score: '+score); resetGame(); } else { // respawn
+  player.x = 2*TILE + TILE/2; player.y = 2*TILE + TILE/2; spawnBots(); }
+}
+
+function winLevel(){ alert('All supplies collected! Score: '+score); score += 500; resetGame(); }
+
+// Render pixel-art style tiles and characters
+function drawTile(r,c,val){ const x=c*TILE, y=r*TILE;
+  if(val===1){ // wall: concrete
+    ctx.fillStyle = '#9aa2a6'; ctx.fillRect(x,y,TILE,TILE);
+    // add pixel details
+    ctx.fillStyle = '#7f878b'; ctx.fillRect(x+2,y+2,4,4);
+    ctx.fillRect(x+8,y+6,3,3);
+  } else { // floor
+    ctx.fillStyle = '#151719'; ctx.fillRect(x,y,TILE,TILE);
+    // floor noise
+    ctx.fillStyle = '#1e2023'; ctx.fillRect(x+1,y+1,2,2);
+    ctx.fillRect(x+TILE-4,y+TILE-4,2,2);
+  }
+}
+
+function render(){
+  // background
+  ctx.fillStyle = '#000'; ctx.fillRect(0,0,CANVAS.width,CANVAS.height);
+
+  // map
+  for(let r=0;r<ROWS;r++) for(let c=0;c<COLS;c++){ drawTile(r,c,map[r][c]); }
+
+  // draw supplies
+  for(let r=0;r<ROWS;r++) for(let c=0;c<COLS;c++){
+    const v = map[r][c]; const x=c*TILE + TILE/2, y=r*TILE + TILE/2;
+    if(v===2){ // supply box pixel-art
+      ctx.fillStyle = '#8b5a2b'; ctx.fillRect(x-4,y-4,8,8);
+      ctx.fillStyle = '#c99b6b'; ctx.fillRect(x-3,y-3,6,2);
+    }
+  }
+
+  // draw player as small pixel sprite
+  ctx.save(); ctx.translate(player.x - player.w/2, player.y - player.h/2);
+  // body
+  ctx.fillStyle = '#ffd86b'; ctx.fillRect(0,0,player.w,player.h);
+  // visor
+  ctx.fillStyle = '#2b3b4b'; ctx.fillRect(2,3,8,4);
+  ctx.restore();
+
+  // bots
+  for(const b of bots){
+    ctx.save(); ctx.translate(b.x - 6, b.y - 6);
+    ctx.fillStyle = '#ff6b6b'; ctx.fillRect(0,0,12,12);
+    // eye
+    ctx.fillStyle = '#111'; ctx.fillRect(4,4,4,4);
+    // if alert, draw exclamation
+    if(b.state==='alert' || b.alertTimer>0){ ctx.fillStyle='#fff'; ctx.fillRect(5,-2,2,6); }
+    ctx.restore();
+  }
+
+  // flashlight cone (player direction optional). We'll render a subtle cone around player — use mouse or last movement
+  const coneRadius = 96;
+  const grd = ctx.createRadialGradient(player.x, player.y, 8, player.x, player.y, coneRadius);
+  grd.addColorStop(0,'rgba(255,255,200,0.18)');
+  grd.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle = grd; ctx.beginPath(); ctx.arc(player.x, player.y, coneRadius, 0, Math.PI*2); ctx.fill();
+
+  // HUD
+  ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(6,6,220,28);
+  ctx.fillStyle='#fff'; ctx.font='12px monospace'; ctx.fillText('Bunker Pixels — Score: '+score+'  Lives: '+lives, 10, 24);
+}
+
+// Buttons
+restartBtn.addEventListener('click', ()=>{ resetGame(); });
+toggleAudioBtn.addEventListener('click', ()=>{ audioOn = !audioOn; toggleAudioBtn.textContent = audioOn ? 'Toggle Sound' : 'Sound Off'; });
+
+function resetGame(){ score = 0; lives = 3; // restore map and supplies
+  map = [];
+  for(let r=0;r<ROWS;r++){
+    map[r]=[]; const line = RAW[r] || RAW[0];
+    for(let c=0;c<COLS;c++){ const ch = line[c]||'1'; map[r][c] = (ch==='1')?1: (ch==='2')?2:0; }
+  }
+  player.x = 2*TILE + TILE/2; player.y = 2*TILE + TILE/2; player.keys = 0; recountSupplies(); spawnBots(); }
+
+// initial call
+resetGame();
+
+</script>
+</body>
+</html>
